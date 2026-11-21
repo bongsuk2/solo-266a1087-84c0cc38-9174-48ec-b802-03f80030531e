@@ -10,12 +10,32 @@ Stage 2 keeps that optimum deviation fixed (gap <= optimum + tolerance) and
         minimises sum_i |w_i - init_weight_i|.
 
 Absolute values are modelled with non-negative slack pairs:
-  * group g:  A_g w + d+_g - d-_g = target_g,  objective picks up d+ + d-;
+  * group g:  A_g w + d+_g - d-_g = target_g;
   * household i movement:  w_i - v_i <= init_i and -w_i - v_i <= -init_i.
 
 The factor bounds make the feasible region a non-empty compact box, so both
 LPs always have an optimum; any non-optimal solver status is reported as a
 computation failure instead of returning partial numbers.
+
+Balance determination
+---------------------
+Inputs are capped at 1,000,000 with at most six decimal places, so the
+smallest *meaningful* group deviation is 1e-6.  Balance is decided from the
+stage-1 slack variables (``d+ - d-`` per group): when the targets are
+reachable HiGHS drives those slacks to exactly zero at every input scale
+(single households and ten-thousand-member groups alike), while a genuine
+shortfall shows up with its full magnitude -- a 5e-7 gap is reported as
+~5e-7, down to the detection floor.  A batch is therefore balanced only when
+**every** group of both dimensions has its slack inside
+``BALANCE_ABS_EPS`` (2e-7, five times below the 1e-6 input quantum).  Stage
+2 only picks the minimum-movement weights among the stage-1 optima; its
+larger floating-point noise at million-scale variables never feeds the
+balance decision.
+
+When the batch cannot be balanced, no weights are served.  The group
+differences are then aggregated household-by-household from the best
+feasible solution actually returned, so the numbers always reconcile with
+the (withheld) per-household weights.
 """
 
 from __future__ import annotations
@@ -31,8 +51,17 @@ import numpy as np
 LOWER_FACTOR = 0.5
 UPPER_FACTOR = 2.0
 # Extra slack (in household units) allowed when freezing the stage-1 optimum.
-GAP_TOLERANCE = 1e-6
-BALANCED_TOLERANCE = 1e-5
+# Kept far below the 1e-6 input granularity so a truly balanceable batch can
+# never be misreported as unbalanced by the freeze constraint.
+GAP_TOLERANCE = 1e-8
+# HiGHS feasibility/optimality tolerances: tighter than the default 1e-7 so
+# that six-decimal-place targets are honoured well below the 1e-6 gap that
+# distinguishes a real imbalance from numerical noise.
+SOLVER_TOLERANCE = 1e-9
+# Per-group balance band applied to the stage-1 slacks.  Empirically the
+# slacks are exactly zero for reachable targets at all supported scales, so
+# this only guards against residual solver noise; it stays well under 1e-6.
+BALANCE_ABS_EPS = 2e-7
 
 
 @contextmanager
@@ -74,6 +103,15 @@ def _new_highs() -> highspy.Highs:
     h.setOptionValue("log_to_console", False)
     # Both LPs are small in row count; simplex handles the bounds-heavy form.
     h.setOptionValue("solver", "simplex")
+    # Tight feasibility tolerances are required for six-decimal targets:
+    # the default 1e-7 would let residuals approach the 1e-6 input quantum.
+    for option in (
+        "primal_feasibility_tolerance",
+        "dual_feasibility_tolerance",
+        "primal_residual_tolerance",
+        "dual_residual_tolerance",
+    ):
+        h.setOptionValue(option, SOLVER_TOLERANCE)
     return h
 
 
@@ -143,7 +181,17 @@ def solve(households: list[dict], target_rows: list[dict]) -> SolveResult:
     if reason is not None:
         return SolveResult([], False, math.inf, [], failure_reason=reason)
 
-    opt_gap = float(h1.getObjectiveValue())
+    stage1_solution = np.asarray(h1.getSolution().col_value, dtype=float)
+    d_plus_1 = stage1_solution[n:n + m]
+    d_minus_1 = stage1_solution[n + m:n + 2 * m]
+    # Authoritative per-group deviations from the stage-1 optimum slacks.
+    stage1_diffs = d_plus_1 - d_minus_1
+    opt_gap = float(np.abs(stage1_diffs).sum())
+
+    # Balanced only when EVERY group of both dimensions hits its target.
+    # The stage-1 slacks are exactly zero for reachable targets at any
+    # supported input scale; anything above the noise band is a real gap.
+    balanced = bool(np.all(np.abs(stage1_diffs) <= BALANCE_ABS_EPS))
 
     # ------------------------------------------------------------------
     # Stage 2: variables [w (n), v (n), d+ (m), d- (m)], min sum(v)
@@ -191,26 +239,33 @@ def solve(households: list[dict], target_rows: list[dict]) -> SolveResult:
 
     solution = np.asarray(h2.getSolution().col_value, dtype=float)
     weights = solution[:n]
-    d_plus = solution[2 * n:2 * n + m]
-    d_minus = solution[2 * n + m:2 * n + 2 * m]
 
     # Clamp tiny numerical drift outside the legal factor range.
     weights = np.minimum(np.maximum(weights, lower), upper)
 
-    diffs = d_plus - d_minus  # weighted_count - target per group
-    gap = float(np.abs(diffs).sum())
-    balanced = gap <= max(BALANCED_TOLERANCE, BALANCED_TOLERANCE * m)
+    # Reported differences are aggregated directly from the per-household
+    # weights of this optimal solution (difference = weighted_count - target
+    # per group), so served numbers always reconcile household-by-household
+    # with the run's best feasible weights.
+    group_diffs: list[dict] = []
+    per_group_residuals: list[float] = []
+    for gi, group in enumerate(groups):
+        member_weights = [float(weights[i]) for i in membership[gi]]
+        weighted = math.fsum(member_weights)
+        diff = weighted - float(targets[gi])
+        per_group_residuals.append(abs(diff))
+        group_diffs.append(
+            {
+                "dimension": group.dimension,
+                "group_name": group.name,
+                "weighted_count": weighted,
+                "target_count": float(targets[gi]),
+                "difference": diff,
+            }
+        )
 
-    group_diffs = [
-        {
-            "dimension": groups[i].dimension,
-            "group_name": groups[i].name,
-            "weighted_count": float(targets[i] + diffs[i]),
-            "target_count": float(targets[i]),
-            "difference": float(diffs[i]),
-        }
-        for i in range(m)
-    ]
+    gap = math.fsum(per_group_residuals)
+
     return SolveResult(
         weights=[float(w) for w in weights],
         balanced=balanced,

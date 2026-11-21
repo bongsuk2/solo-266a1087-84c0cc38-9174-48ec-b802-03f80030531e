@@ -60,7 +60,8 @@ CREATE TABLE IF NOT EXISTS weighting_jobs (
     target_version      INTEGER NOT NULL,
     status              TEXT NOT NULL
                         CHECK (status IN ('running', 'balanced',
-                                          'unbalanced', 'failed')),
+                                          'unbalanced', 'failed',
+                                          'revoked')),
     is_balanced         INTEGER,
     objective_gap       REAL,
     error_reason        TEXT,
@@ -70,6 +71,13 @@ CREATE TABLE IF NOT EXISTS weighting_jobs (
 
 CREATE INDEX IF NOT EXISTS idx_jobs_versions
     ON weighting_jobs(respondent_version, target_version);
+
+-- One-row-per-key bookkeeping for lightweight in-place schema migrations
+-- (e.g. the post-upgrade revalidation of balanced jobs).
+CREATE TABLE IF NOT EXISTS schema_meta (
+    key    TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS weight_results (
     job_id       INTEGER NOT NULL,
@@ -107,7 +115,61 @@ def connect(db_path: str | None = None) -> sqlite3.Connection:
 
 def init_db(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
+    _migrate_job_status_check(conn)
     conn.commit()
+
+
+def _migrate_job_status_check(conn: sqlite3.Connection) -> None:
+    """Widen the weighting_jobs status CHECK to include 'revoked'.
+
+    Databases created before the upgrade carry a CHECK constraint that only
+    knows running/balanced/unbalanced/failed.  SQLite cannot ALTER a
+    constraint, so the table is rebuilt once and the migration is recorded in
+    schema_meta; freshly created databases already have the new constraint
+    and skip this path.
+    """
+    done = conn.execute(
+        "SELECT value FROM schema_meta WHERE key = 'job_status_revoked_migration'"
+    ).fetchone()
+    if done is not None:
+        return
+
+    has_old_check = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='weighting_jobs'"
+    ).fetchone()
+    if has_old_check is not None and "'revoked'" not in (has_old_check["sql"] or ""):
+        conn.executescript(
+            """
+            ALTER TABLE weighting_jobs RENAME TO weighting_jobs_legacy;
+            CREATE TABLE weighting_jobs (
+                id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+                respondent_version  INTEGER NOT NULL,
+                target_version      INTEGER NOT NULL,
+                status              TEXT NOT NULL
+                                    CHECK (status IN ('running', 'balanced',
+                                                      'unbalanced', 'failed',
+                                                      'revoked')),
+                is_balanced         INTEGER,
+                objective_gap       REAL,
+                error_reason        TEXT,
+                created_at          TEXT NOT NULL,
+                finished_at         TEXT
+            );
+            INSERT INTO weighting_jobs
+                (id, respondent_version, target_version, status, is_balanced,
+                 objective_gap, error_reason, created_at, finished_at)
+            SELECT id, respondent_version, target_version, status, is_balanced,
+                   objective_gap, error_reason, created_at, finished_at
+            FROM weighting_jobs_legacy;
+            DROP TABLE weighting_jobs_legacy;
+            CREATE INDEX IF NOT EXISTS idx_jobs_versions
+                ON weighting_jobs(respondent_version, target_version);
+            """
+        )
+    conn.execute(
+        "INSERT INTO schema_meta(key, value) VALUES "
+        "('job_status_revoked_migration', 'applied')"
+    )
 
 
 @contextmanager

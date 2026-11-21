@@ -30,6 +30,7 @@ from .errors import (
     MissingTargetsError,
     NoResultError,
     NotReadyError,
+    ResultRevokedError,
     ValidationError,
 )
 
@@ -40,6 +41,7 @@ STATUS_LABELS = {
     "balanced": "已配平",
     "unbalanced": "无法配平",
     "failed": "计算失败",
+    "revoked": "已停供，请用当前两表重新配权",
 }
 
 
@@ -52,15 +54,149 @@ def _content_hash(records: list[dict]) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _balance_eps(target: float) -> float:
+    # Scale-free noise band matching the solver's stage-1 balance test:
+    # reachable targets produce exactly zero slack at any supported scale,
+    # so 2e-7 sits five times below the 1e-6 input granularity.
+    return weighting.BALANCE_ABS_EPS
+
+
+def verify_saved_weights(
+    households: list[dict],
+    target_rows: list[dict],
+    saved_weights: dict[str, float],
+) -> tuple[bool, list[str]]:
+    """Re-check persisted per-household weights against the exact two table
+    versions a job was computed from.
+
+    A saved result keeps being served only when *all* of the following hold:
+
+    1. every roster household has exactly one saved weight and no weight
+       exists for an unknown household;
+    2. every saved weight stays within the 0.5x..2x initial-weight bounds;
+    3. for every group of **both** dimensions, the weighted household count
+       (aggregated from the saved per-household weights) equals that group's
+       target within the solver noise band.
+
+    Returns ``(ok, reasons)``; ``reasons`` explains every failed check.
+    """
+    reasons: list[str] = []
+
+    if len(saved_weights) != len(households):
+        reasons.append(
+            f"逐户权重户数({len(saved_weights)})与名单户数({len(households)})不一致"
+        )
+    unknown = sorted(set(saved_weights) - {h["household_id"] for h in households})
+    if unknown:
+        reasons.append(f"存在名单外户号的权重: {unknown[:10]}")
+
+    by_id = {h["household_id"]: h for h in households}
+    for hid, weight in saved_weights.items():
+        hh = by_id.get(hid)
+        if hh is None:
+            continue
+        low = weighting.LOWER_FACTOR * hh["init_weight"]
+        high = weighting.UPPER_FACTOR * hh["init_weight"]
+        if not (low - weighting.BALANCE_ABS_EPS <= float(weight) <= high
+                + weighting.BALANCE_ABS_EPS):
+            reasons.append(
+                f"户 {hid} 权重 {weight} 超出初始权重上下限"
+                f"[{low}, {high}]"
+            )
+            break
+
+    for dimension, column in (("district", "district"),
+                              ("size_band", "size_band")):
+        grouped: dict[str, float] = {}
+        for hh in households:
+            hid = hh["household_id"]
+            if hid not in saved_weights:
+                continue
+            group = hh[column]
+            grouped[group] = grouped.get(group, 0.0) + float(
+                saved_weights[hid]
+            )
+        for row in target_rows:
+            if row["dimension"] != dimension:
+                continue
+            group = row["group_name"]
+            target = float(row["target_count"])
+            weighted = grouped.get(group, 0.0)
+            if abs(weighted - target) > _balance_eps(target):
+                reasons.append(
+                    f"{dimension}/{group} 加权户数 {weighted!r} "
+                    f"不等于目标 {target!r}"
+                )
+                break
+
+    return not reasons, reasons
+
+
 class WeightingService:
     def __init__(self, db_path: str | None = None):
         self._db_path = db_path or database.DEFAULT_DB_PATH
         self._lock = threading.RLock()
         with database.db_session(self._db_path) as conn:
             database.init_db(conn)
+            self._revalidate_legacy_balanced_jobs(conn)
         # One background thread at a time; a new replacement supersedes it.
         self._worker: threading.Thread | None = None
         self._worker_token: uuid.UUID | None = None
+
+    # ------------------------------------------------------------------
+    # Post-upgrade revalidation of historically balanced jobs
+    # ------------------------------------------------------------------
+    def _revalidate_legacy_balanced_jobs(self, conn: sqlite3.Connection) -> None:
+        """Re-check every balanced job against the exact table version pair
+        it was computed from, before any of its weights/differences are
+        served again after an upgrade.
+
+        Jobs that still satisfy the factor bounds and every group target keep
+        their job id and stay in service.  Failing jobs are marked
+        ``revoked``: their weights and differences are withdrawn and the
+        status response asks for a recomputation against the current tables.
+        Runs once per database; the outcome is recorded in schema_meta so the
+        decision is not silently re-made on every restart.
+        """
+        done = conn.execute(
+            "SELECT value FROM schema_meta WHERE key = 'balanced_revalidation'"
+        ).fetchone()
+        if done is not None:
+            return
+
+        jobs = conn.execute(
+            "SELECT id, respondent_version, target_version "
+            "FROM weighting_jobs WHERE status = 'balanced'"
+        ).fetchall()
+        for job in jobs:
+            households = self._load_respondents(
+                conn, job["respondent_version"]
+            )
+            target_rows = self._load_targets(conn, job["target_version"])
+            weight_rows = conn.execute(
+                "SELECT household_id, weight FROM weight_results WHERE job_id = ?",
+                (job["id"],),
+            ).fetchall()
+            saved = {r["household_id"]: r["weight"] for r in weight_rows}
+            ok, reasons = verify_saved_weights(
+                households, target_rows, saved
+            )
+            if not ok:
+                conn.execute(
+                    "UPDATE weighting_jobs SET status='revoked', "
+                    "is_balanced=0, error_reason=? WHERE id=?",
+                    (
+                        "升级复核未通过，已停供旧结果，请用当前两表重新配权: "
+                        + "；".join(reasons),
+                        job["id"],
+                    ),
+                )
+        conn.execute(
+            "INSERT INTO schema_meta(key, value) VALUES "
+            "('balanced_revalidation', ?)",
+            (_utc_now(),),
+        )
+        conn.commit()
 
     # ------------------------------------------------------------------
     # Snapshot reads
@@ -325,6 +461,12 @@ class WeightingService:
         elif status == "unbalanced":
             body["message"] = "无法配平，请领取各组差额排查缺样"
             body["objective_gap"] = job["objective_gap"]
+        elif status == "revoked":
+            body["message"] = (
+                "该作业升级复核未通过，权重与差额已停供，"
+                "请用当前两表重新发起配权"
+            )
+            body["error_reason"] = job["error_reason"]
         else:  # failed
             body["message"] = f"计算失败: {job['error_reason']}"
             body["error_reason"] = job["error_reason"]
@@ -458,28 +600,17 @@ class WeightingService:
                             "error_reason=NULL, finished_at=? WHERE id=?",
                             (result.gap, _utc_now(), job_id),
                         )
+                        # Balanced: only per-household weights are served.
+                        # Group differences belong to the unbalanced path;
+                        # the differences endpoint recomputes them from the
+                        # saved weights when a verification reference is
+                        # needed.
                         conn.executemany(
                             "INSERT INTO weight_results"
                             "(job_id, household_id, weight) VALUES (?, ?, ?)",
                             [
                                 (job_id, hh["household_id"], w)
                                 for hh, w in zip(households, result.weights)
-                            ],
-                        )
-                        conn.executemany(
-                            "INSERT INTO diff_results"
-                            "(job_id, dimension, group_name, weighted, "
-                            "target_count, difference) VALUES (?, ?, ?, ?, ?, ?)",
-                            [
-                                (
-                                    job_id,
-                                    d["dimension"],
-                                    d["group_name"],
-                                    d["weighted_count"],
-                                    d["target_count"],
-                                    d["difference"],
-                                )
-                                for d in result.group_diffs
                             ],
                         )
                     else:
@@ -489,6 +620,9 @@ class WeightingService:
                             "error_reason=NULL, finished_at=? WHERE id=?",
                             (result.gap, _utc_now(), job_id),
                         )
+                        # Unbalanced: no weights may be served, only the
+                        # per-group differences aggregated household by
+                        # household from this run's best-feasible solution.
                         conn.executemany(
                             "INSERT INTO diff_results"
                             "(job_id, dimension, group_name, weighted, "
@@ -570,6 +704,17 @@ class WeightingService:
                     "target_version": t_ver,
                 },
             )
+        if job["status"] == "revoked":
+            raise ResultRevokedError(
+                "该作业升级复核未通过，逐户权重与分组差额已停供，"
+                "请用当前两表重新发起配权",
+                {
+                    "job_id": job["id"],
+                    "error_reason": job["error_reason"],
+                    "respondent_version": r_ver,
+                    "target_version": t_ver,
+                },
+            )
         return job, r_ver, t_ver
 
     def get_weights(self, limit: int | None = None, offset: int = 0) -> dict:
@@ -614,12 +759,21 @@ class WeightingService:
     def get_differences(self) -> dict:
         with self._lock, database.db_session(self._db_path) as conn:
             job, r_ver, t_ver = self._current_finished_job(conn)
-            rows = conn.execute(
-                "SELECT dimension, group_name, weighted AS weighted_count, "
-                "target_count, difference FROM diff_results "
-                "WHERE job_id = ? ORDER BY dimension, group_name",
-                (job["id"],),
-            ).fetchall()
+            if job["status"] == "unbalanced":
+                rows = conn.execute(
+                    "SELECT dimension, group_name, weighted AS weighted_count, "
+                    "target_count, difference FROM diff_results "
+                    "WHERE job_id = ? ORDER BY dimension, group_name",
+                    (job["id"],),
+                ).fetchall()
+                differences = [dict(r) for r in rows]
+            else:
+                # Balanced jobs no longer store diff rows: recompute the
+                # verification reference from the saved per-household weights
+                # against the same target snapshots.
+                differences = self._differences_from_weights(
+                    conn, job, r_ver, t_ver
+                )
             return {
                 "status": job["status"],
                 "job_id": job["id"],
@@ -627,13 +781,54 @@ class WeightingService:
                 "target_version": t_ver,
                 "objective_gap": job["objective_gap"],
                 "is_balanced": bool(job["is_balanced"]),
-                "differences": [dict(r) for r in rows],
+                "differences": differences,
                 "message": (
                     "各组加权户数减目标户数的差额（difference = weighted - target）"
                     if job["status"] == "unbalanced"
-                    else "当前版本已配平，差额仅作核验参考"
+                    else "当前版本已配平，差额仅作核验参考（由已保存的逐户权重汇总）"
                 ),
             }
+
+    def _differences_from_weights(
+        self,
+        conn: sqlite3.Connection,
+        job: sqlite3.Row,
+        r_ver: int,
+        t_ver: int,
+    ) -> list[dict]:
+        households = self._load_respondents(conn, r_ver)
+        targets = self._load_targets(conn, t_ver)
+        weight_rows = conn.execute(
+            "SELECT household_id, weight FROM weight_results WHERE job_id = ?",
+            (job["id"],),
+        ).fetchall()
+        saved = {r["household_id"]: r["weight"] for r in weight_rows}
+
+        differences: list[dict] = []
+        for dimension, column in (("district", "district"),
+                                  ("size_band", "size_band")):
+            grouped: dict[str, float] = {}
+            for hh in households:
+                group = hh[column]
+                grouped[group] = grouped.get(group, 0.0) + float(
+                    saved.get(hh["household_id"], 0.0)
+                )
+            for row in targets:
+                if row["dimension"] != dimension:
+                    continue
+                target = float(row["target_count"])
+                weighted = grouped.get(row["group_name"], 0.0)
+                differences.append(
+                    {
+                        "dimension": dimension,
+                        "group_name": row["group_name"],
+                        "weighted_count": weighted,
+                        "target_count": target,
+                        "difference": weighted - target,
+                    }
+                )
+        differences.sort(key=lambda d: (d["dimension"], d["group_name"]))
+        return differences
 
     def get_versions(self) -> dict:
         with self._lock, database.db_session(self._db_path) as conn:

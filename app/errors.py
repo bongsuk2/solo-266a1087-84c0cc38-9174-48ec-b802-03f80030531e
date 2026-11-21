@@ -38,6 +38,14 @@ class NoResultError(WeightingError):
     code = "result_unavailable"
 
 
+class ResultRevokedError(WeightingError):
+    """A previously balanced job failed the post-upgrade re-check against the
+    exact table versions it was computed from; its outputs are withdrawn."""
+
+    status_code = 409
+    code = "result_revoked"
+
+
 class JobRunningError(WeightingError):
     status_code = 409
     code = "weighting_in_progress"
